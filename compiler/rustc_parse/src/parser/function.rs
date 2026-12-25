@@ -337,6 +337,21 @@ impl<'a> Parser<'a> {
         } else {
             &[exp!(Gen), exp!(Const), exp!(Async), exp!(Unsafe), exp!(Safe), exp!(Extern)]
         };
+
+        // Most tokens are none of these keywords. Rule them all out with a single identifier
+        // lookup, recording the same expected tokens as the individual checks below would.
+        if case == Case::Sensitive
+            && !self.token.non_raw_ident().is_some_and(|ident| {
+                ident.name == kw::Fn || quals.iter().any(|exp| exp.kw == ident.name)
+            })
+        {
+            self.expected_token_types.insert(exp!(Fn).token_type);
+            for exp in quals {
+                self.expected_token_types.insert(exp.token_type);
+            }
+            return false;
+        }
+
         self.check_keyword_case(exp!(Fn), case) // Definitely an `fn`.
             // `$qual fn` or `$qual $qual`:
             || quals.iter().any(|&exp| self.check_keyword_case(exp, case))

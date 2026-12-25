@@ -17,8 +17,9 @@ use tracing::debug;
 
 use super::diagnostics::ConsumeClosingDelim;
 use super::{
-    AllowConstBlockItems, AttrWrapper, ExpTokenPair, FnContext, FnParseMode, FollowedByType,
-    ForceCollect, IsDotDotDot, Parser, PathStyle, Recovered, Trailing, UsePreAttrPos,
+    AllowConstBlockItems, AttrWrapper, ExpKeywordPair, ExpTokenPair, FnContext, FnParseMode,
+    FollowedByType, ForceCollect, IsDotDotDot, Parser, PathStyle, Recovered, Trailing,
+    UsePreAttrPos,
 };
 use crate::diagnostics::{
     self, MacroExpandsToAdtField, UseDoubleColonSuggestion, UseRegularStructSuggestion,
@@ -1081,6 +1082,22 @@ impl<'a> Parser<'a> {
 
     /// Is this an `[impl(in? path)]? const? unsafe? auto? trait` item?
     fn check_trait_front_matter(&mut self) -> bool {
+        // `impl`, and every keyword that can start one of the `SUFFIXES`.
+        const STARTS: &[ExpKeywordPair] =
+            &[exp!(Impl), exp!(Const), exp!(Unsafe), exp!(Auto), exp!(Trait)];
+        // Most tokens are none of these keywords. Rule them all out with a single identifier
+        // lookup, recording the same expected tokens as the individual checks below would.
+        if !self
+            .token
+            .non_raw_ident()
+            .is_some_and(|ident| STARTS.iter().any(|exp| exp.kw == ident.name))
+        {
+            for exp in STARTS {
+                self.expected_token_types.insert(exp.token_type);
+            }
+            return false;
+        }
+
         const SUFFIXES: &[&[Symbol]] = &[
             &[kw::Trait],
             &[kw::Auto, kw::Trait],
