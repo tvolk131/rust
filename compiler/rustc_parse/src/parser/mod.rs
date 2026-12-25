@@ -1405,6 +1405,27 @@ impl<'a> Parser<'a> {
 
     /// Parses a single token tree from the input.
     pub fn parse_token_tree(&mut self) -> TokenTree {
+        /// Counts the tokens that bumping through `stream` would step over. Gives up on very deep
+        /// nesting to bound the recursion.
+        fn count_inner_tokens(stream: &TokenStream, depth: u32) -> Option<u32> {
+            if depth >= 32 {
+                return None;
+            }
+            let mut n = 0u32;
+            for tree in stream.iter() {
+                match tree {
+                    TokenTree::Token(..) => n = n.checked_add(1)?,
+                    TokenTree::Delimited(_, _, delim, inner) => {
+                        if !delim.skip() {
+                            n = n.checked_add(2)?;
+                        }
+                        n = n.checked_add(count_inner_tokens(inner, depth + 1)?)?;
+                    }
+                }
+            }
+            Some(n)
+        }
+
         if self.token.kind.open_delim().is_some() {
             // Clone the `TokenTree::Delimited` that we are currently
             // within. That's what we are going to return.
@@ -1423,6 +1444,17 @@ impl<'a> Parser<'a> {
                 // delimited sequence. This is a perf win when dealing with
                 // declarative macros that pass large `tt` fragments through
                 // multiple rules, as seen in the uom-0.37.0 crate.
+                self.token_cursor.bump_to_end();
+                self.bump();
+                debug_assert_eq!(self.token_cursor.depth(), target_depth);
+            } else if let TokenTree::Delimited(span, _, _, contents) = &tree
+                // `bump` derives a dummy span from the token before it, so don't skip that token.
+                && !span.close.is_dummy()
+                && let Some(n) = count_inner_tokens(contents, 0)
+            {
+                // Capturing only records a cursor and how many tokens to replay from it. So we can
+                // skip to the end here too, if we account for the tokens we stepped over.
+                self.num_bump_calls += n;
                 self.token_cursor.bump_to_end();
                 self.bump();
                 debug_assert_eq!(self.token_cursor.depth(), target_depth);
