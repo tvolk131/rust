@@ -7,7 +7,7 @@ use ast::token::IdentKind;
 use rustc_ast::token::NtPatKind::*;
 use rustc_ast::token::TokenKind::*;
 use rustc_ast::token::{self, Delimiter, NonterminalKind, Token, TokenKind};
-use rustc_ast::tokenstream::{self, DelimSpan, TokenStream};
+use rustc_ast::tokenstream::{self, DelimSpan, TokenStream, TokenTree};
 use rustc_ast::{self as ast, DUMMY_NODE_ID, NodeId, Safety};
 use rustc_ast_pretty::pprust;
 use rustc_attr_ir::diagnostic::Directive;
@@ -40,7 +40,9 @@ use crate::base::{
 use crate::diagnostics;
 use crate::expand::{AstFragment, AstFragmentKind, ensure_complete_parse, parse_ast_fragment};
 use crate::mbe::macro_check::check_meta_variables;
-use crate::mbe::macro_parser::{Ambiguity, ErrorReported, Failure, MatcherLoc, Success, TtParser};
+use crate::mbe::macro_parser::{
+    Ambiguity, ErrorReported, Failure, MatcherLoc, Success, TtParser, token_name_eq,
+};
 use crate::mbe::quoted::{RulePart, parse_one_tt};
 use crate::mbe::transcribe::transcribe;
 use crate::mbe::{self, KleeneOp};
@@ -363,6 +365,9 @@ fn trace_macros_note(cx_expansions: &mut FxIndexMap<Span, Vec<String>>, sp: Span
 }
 
 pub(super) trait Tracker<'matcher> {
+    /// Whether this tracker must observe every arm, including those that trivially cannot match.
+    const OBSERVES_FAILURES: bool = true;
+
     /// Provide context on the arm that's about to be matched.
     fn prepare(&mut self, which_matcher: WhichMatcher, matcher: &'matcher [MatcherLoc]);
 
@@ -406,6 +411,8 @@ pub(super) trait Tracker<'matcher> {
 pub(super) struct NoopTracker;
 
 impl<'matcher> Tracker<'matcher> for NoopTracker {
+    const OBSERVES_FAILURES: bool = false;
+
     fn prepare(&mut self, _which_matcher: WhichMatcher, _matcher: &'matcher [MatcherLoc]) {}
 
     fn before_match_loc(&mut self, _parser: &TtParser, _matcher: &'matcher MatcherLoc) {}
@@ -603,6 +610,63 @@ pub(super) enum CanRetry {
     No(ErrorGuaranteed),
 }
 
+/// Cheaply checks whether the start of `arg` rules out a match against `lhs`.
+///
+/// This walks literal tokens and `tt`, `ident` and `lifetime` fragments only. Up to the first
+/// sequence there is a single matcher position, and each of these consumes exactly one token tree
+/// without being able to emit an error or gate a feature. A mismatch is therefore always a plain
+/// [`Failure`], and the arm can be skipped without cloning the parser. Returns `true` whenever the
+/// answer isn't certain.
+fn prefix_may_match(lhs: &[MatcherLoc], mut arg: &TokenStream) -> bool {
+    // Arms that differ usually do so early. Don't repeat much work for those that match.
+    const MAX_PREFIX: usize = 8;
+
+    let mut index = 0;
+    for loc in lhs.iter().take(MAX_PREFIX) {
+        match loc {
+            // After a closing delimiter we'd have to continue in the parent stream.
+            MatcherLoc::Token { token } if token.kind.close_delim().is_some() => return true,
+            MatcherLoc::Token { .. }
+            | MatcherLoc::MetaVarDecl {
+                kind: NonterminalKind::TT | NonterminalKind::Ident | NonterminalKind::Lifetime,
+                ..
+            } => {}
+            _ => return true,
+        }
+        // The input ended, at `Eof` or at a closing delimiter, but the arm needs another token.
+        let Some(tree) = arg.get(index) else { return false };
+        match tree {
+            // The parser desugars doc comments into several tokens.
+            TokenTree::Token(Token { kind: token::DocComment(..), .. }, _) => return true,
+            TokenTree::Token(token, _) => {
+                let matches = match loc {
+                    MatcherLoc::Token { token: expected } => token_name_eq(expected, token),
+                    MatcherLoc::MetaVarDecl { kind, .. } => {
+                        Parser::nonterminal_may_begin_with(*kind, token)
+                    }
+                    _ => unreachable!(),
+                };
+                if !matches {
+                    return false;
+                }
+            }
+            // Invisible delimiters need the parser's special handling.
+            TokenTree::Delimited(_, _, delim, _) if delim.skip() => return true,
+            TokenTree::Delimited(_, _, delim, inner) => match loc {
+                MatcherLoc::MetaVarDecl { kind: NonterminalKind::TT, .. } => {}
+                MatcherLoc::Token { token } if token.kind == delim.as_open_token_kind() => {
+                    arg = inner;
+                    index = 0;
+                    continue;
+                }
+                _ => return false,
+            },
+        }
+        index += 1;
+    }
+    true
+}
+
 /// Try expanding the macro. Returns the index of the successful arm and its named_matches if it was successful,
 /// and nothing if it failed. On failure, it's the callers job to use `track` accordingly to record all errors
 /// correctly.
@@ -642,6 +706,9 @@ pub(super) fn try_match_macro<'matcher, T: Tracker<'matcher>>(
     let gated_spans_snapshot = mem::take(&mut *psess.gated_spans.spans.borrow_mut());
     for (i, rule) in rules.iter().enumerate() {
         let MacroRule::Func { lhs, .. } = rule else { continue };
+        if !T::OBSERVES_FAILURES && rules.len() > 1 && !prefix_may_match(lhs, arg) {
+            continue;
+        }
         let _tracing_span = trace_span!("Matching arm", %i);
 
         track.prepare(WhichMatcher::FOR_FUNC, lhs);
