@@ -1482,6 +1482,8 @@ pub struct Resolver<'ra, 'tcx> {
     local_macro_map: FxHashMap<LocalDefId, &'ra Arc<SyntaxExtension>> = default::fx_hash_map(),
     /// Lazily populated cache of macro definitions loaded from external crates.
     extern_macro_map: RwLock<FxHashMap<DefId, &'ra Arc<SyntaxExtension>>>,
+    /// Resolved parent modules of external macro definitions.
+    extern_macro_def_scopes: RwLock<FxHashMap<DefId, ExternModule<'ra>>>,
     dummy_ext_bang: &'ra Arc<SyntaxExtension>,
     dummy_ext_derive: &'ra Arc<SyntaxExtension>,
     non_macro_attr: &'ra Arc<SyntaxExtension>,
@@ -1919,6 +1921,7 @@ impl<'ra, 'tcx> Resolver<'ra, 'tcx> {
             registered_attr_tools,
             registered_lint_tools,
             extern_macro_map: Default::default(),
+            extern_macro_def_scopes: Default::default(),
             dummy_ext_bang: arenas.alloc_macro(SyntaxExtension::dummy_bang(edition)),
             dummy_ext_derive: arenas.alloc_macro(SyntaxExtension::dummy_derive(edition)),
             non_macro_attr: arenas.alloc_macro(SyntaxExtension::non_macro_attr(edition)),

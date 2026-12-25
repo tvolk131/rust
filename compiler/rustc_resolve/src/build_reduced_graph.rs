@@ -182,10 +182,16 @@ impl<'ra, 'tcx> Resolver<'ra, 'tcx> {
 
     pub(crate) fn macro_def_scope(&self, def_id: DefId) -> Module<'ra> {
         if let Some(id) = def_id.as_local() {
-            self.local_macro_def_scopes[&id].to_module()
-        } else {
-            self.get_nearest_non_block_module(def_id)
+            return self.local_macro_def_scopes[&id].to_module();
         }
+        if let Some(module) = self.extern_macro_def_scopes.borrow().get(&def_id) {
+            return module.to_module();
+        }
+        // Look up the parent outside the cache lock. The module map already
+        // synchronizes construction when parallel lookups race on a miss.
+        let module = self.get_nearest_non_block_module(def_id);
+        self.extern_macro_def_scopes.borrow_mut().insert(def_id, module.expect_extern());
+        module
     }
 
     /// Gets the `SyntaxExtension` corresponding to `res`.
