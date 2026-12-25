@@ -711,47 +711,46 @@ impl TokenStream {
     }
 
     /// Desugar doc comments like `/// foo` in the stream into `#[doc =
-    /// r"foo"]`. Modifies the `TokenStream` via `Arc::make_mut`, but as little
-    /// as possible.
+    /// r"foo"]`. Only rebuilds the streams that contain doc comments.
     pub fn desugar_doc_comments(&mut self) {
-        if let Some(desugared_stream) = desugar_inner(self.clone()) {
-            *self = desugared_stream;
+        if let Some(desugared) = desugar_inner(self) {
+            *self = desugared;
         }
 
         // The return value is `None` if nothing in `stream` changed.
-        fn desugar_inner(mut stream: TokenStream) -> Option<TokenStream> {
-            let mut i = 0;
-            let mut modified = false;
-            while let Some(tt) = stream.0.get(i) {
-                match tt {
-                    &TokenTree::Token(
-                        Token { kind: token::DocComment(_, attr_style, data), span },
-                        _spacing,
-                    ) => {
-                        let desugared = desugared_tts(attr_style, data, span);
-                        let desugared_len = desugared.len();
-                        Arc::make_mut(&mut stream.0).splice(i..i + 1, desugared);
-                        modified = true;
-                        i += desugared_len;
-                    }
-
-                    &TokenTree::Token(..) => i += 1,
-
-                    &TokenTree::Delimited(sp, spacing, delim, ref delim_stream) => {
-                        if let Some(desugared_delim_stream) = desugar_inner(delim_stream.clone()) {
-                            let new_tt =
-                                TokenTree::Delimited(sp, spacing, delim, desugared_delim_stream);
-                            Arc::make_mut(&mut stream.0)[i] = new_tt;
-                            modified = true;
-                        }
-                        i += 1;
-                    }
+        fn desugar_inner(stream: &TokenStream) -> Option<TokenStream> {
+            let trees = stream.0.as_slice();
+            let mut out = vec![];
+            // Most streams don't change, and some macros pass long ones through here many times.
+            // So keep the search for the first change separate from building the new stream.
+            let first = trees.iter().position(|tree| desugar_tree(tree, &mut out))?;
+            out.reserve(trees.len());
+            out.splice(0..0, trees[..first].iter().cloned());
+            for tree in &trees[first + 1..] {
+                if !desugar_tree(tree, &mut out) {
+                    out.push(tree.clone());
                 }
             }
-            if modified { Some(stream) } else { None }
+            Some(TokenStream::new(out))
         }
 
-        fn desugared_tts(attr_style: AttrStyle, data: Symbol, span: Span) -> Vec<TokenTree> {
+        // Pushes the desugared `tree` to `out`, or returns `false` if nothing in `tree` changed.
+        fn desugar_tree(tree: &TokenTree, out: &mut Vec<TokenTree>) -> bool {
+            match tree {
+                TokenTree::Token(Token { kind: token::DocComment(_, style, data), span }, _) => {
+                    desugar_into(out, *style, *data, *span);
+                    true
+                }
+                TokenTree::Token(..) => false,
+                TokenTree::Delimited(sp, spacing, delim, children) => {
+                    let Some(children) = desugar_inner(children) else { return false };
+                    out.push(TokenTree::Delimited(*sp, *spacing, *delim, children));
+                    true
+                }
+            }
+        }
+
+        fn desugar_into(out: &mut Vec<TokenTree>, attr_style: AttrStyle, data: Symbol, span: Span) {
             // Searches for the occurrences of `"#*` and returns the minimum number of `#`s
             // required to wrap the text. E.g.
             // - `abc d` is wrapped as `r"abc d"` (num_of_hashes = 0)
@@ -787,14 +786,12 @@ impl TokenStream {
             );
 
             if attr_style == AttrStyle::Inner {
-                vec![
-                    TokenTree::token_joint(token::Pound, span),
-                    TokenTree::token_joint_hidden(token::Bang, span),
-                    body,
-                ]
+                out.push(TokenTree::token_joint(token::Pound, span));
+                out.push(TokenTree::token_joint_hidden(token::Bang, span));
             } else {
-                vec![TokenTree::token_joint_hidden(token::Pound, span), body]
+                out.push(TokenTree::token_joint_hidden(token::Pound, span));
             }
+            out.push(body);
         }
     }
 
