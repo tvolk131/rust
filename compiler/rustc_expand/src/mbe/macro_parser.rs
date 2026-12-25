@@ -4,10 +4,6 @@
 //! pathological cases, is worse than traditional use of NFA or Earley parsing, but it's an easier
 //! fit for Macro-by-Example-style rules.
 //!
-//! (In order to prevent the pathological case, we'd need to lazily construct the resulting
-//! `NamedMatch`es at the very end. It'd be a pain, and require more memory to keep around old
-//! matcher positions, but it would also save overhead)
-//!
 //! We don't say this parser uses the Earley algorithm, because it's unnecessarily inaccurate.
 //! The macro parser restricts itself to the features of finite state automata. Earley parsers
 //! can be described as an extension of NFAs with completion rules, prediction rules, and recursion.
@@ -73,7 +69,6 @@
 use std::borrow::Cow;
 use std::fmt::Display;
 use std::ops::ControlFlow;
-use std::rc::Rc;
 
 pub(crate) use NamedMatch::*;
 pub(crate) use ParseResult::*;
@@ -241,32 +236,25 @@ pub(super) fn compute_locs(matcher: &[TokenTree]) -> Vec<MatcherLoc> {
 }
 
 /// A single matcher position, representing the state of matching.
-#[derive(Debug)]
+#[derive(Debug, Copy, Clone)]
 struct MatcherPos {
     /// The index into `TtParser::locs`, which represents the "dot".
     idx: usize,
 
-    /// The matches made against metavar decls so far. On a successful match, this vector ends up
-    /// with one element per metavar decl in the matcher. Each element records token trees matched
-    /// against the relevant metavar by the black box parser. An element will be a `MatchedSeq` if
-    /// the corresponding metavar decl is within a sequence.
-    ///
-    /// It is critical to performance that this is an `Rc`, because it gets cloned frequently when
-    /// processing sequences. Mostly for sequence-ending possibilities that must be tried but end
-    /// up failing.
-    matches: Rc<Vec<NamedMatch>>,
+    // One-based link to uncommitted sequence starts. Zero is the empty path.
+    pending: usize,
 }
 
 // This type is used a lot. Make sure it doesn't unintentionally get bigger.
 #[cfg(target_pointer_width = "64")]
 rustc_data_structures::static_assert_size!(MatcherPos, 16);
 
-impl MatcherPos {
+impl TtParser {
     /// Adds `m` as a named match for the `metavar_idx`-th metavar. There are only two call sites,
     /// and both are hot enough to be always worth inlining.
     #[inline(always)]
     fn push_match(&mut self, metavar_idx: usize, seq_depth: usize, m: NamedMatch) {
-        let matches = Rc::make_mut(&mut self.matches);
+        let matches = &mut self.matches;
         match seq_depth {
             0 => {
                 // We are not within a sequence. Just append `m`.
@@ -433,9 +421,11 @@ pub(crate) struct TtParser {
     /// `parse_tt`.
     next_mps: Vec<MatcherPos>,
 
-    /// Pre-allocate an empty match array, so it can be cloned cheaply for macros with many rules
-    /// that have no metavars.
-    empty_matches: Rc<Vec<NamedMatch>>,
+    // Parsing a nonterminal requires a unique surviving path. Every active state
+    // therefore has the same captures through the last parsed nonterminal.
+    matches: Vec<NamedMatch>,
+    // (previous link, index of MatcherLoc::Sequence) for speculative paths.
+    pending: Vec<(usize, usize)>,
 
     /// Whether an ambiguity error has occurred.
     found_ambiguity: bool,
@@ -446,9 +436,39 @@ impl TtParser {
         TtParser {
             cur_mps: vec![],
             next_mps: vec![],
-            empty_matches: Rc::new(vec![]),
+            matches: vec![],
+            pending: vec![],
             found_ambiguity: false,
         }
+    }
+
+    #[inline]
+    fn start_sequence(&mut self, start: usize, count: usize, depth: usize) {
+        for idx in start..start + count {
+            self.push_match(idx, depth, MatchedSeq(vec![]));
+        }
+    }
+
+    fn commit_pending(&mut self, matcher: &[MatcherLoc], mut link: usize) {
+        // Only one path remains. Compact it into the tail in entry order.
+        // Each parent is earlier in the vector, so this cannot overwrite an
+        // unread parent. Do this iteratively even on deeply nested input.
+        let mut dest = self.pending.len();
+        while link != 0 {
+            let node = self.pending[link - 1];
+            dest -= 1;
+            self.pending[dest] = node;
+            link = node.0;
+        }
+        for i in dest..self.pending.len() {
+            let MatcherLoc::Sequence { next_metavar, num_metavar_decls, seq_depth, .. } =
+                matcher[self.pending[i].1]
+            else {
+                unreachable!()
+            };
+            self.start_sequence(next_metavar, num_metavar_decls, seq_depth);
+        }
+        self.pending.clear();
     }
 
     pub(super) fn has_no_remaining_items_for_step(&self) -> bool {
@@ -484,7 +504,7 @@ impl TtParser {
 
         // Dump all possible `next_mps` into `cur_mps` for the next iteration. Then
         // process the next token.
-        self.cur_mps.append(&mut self.next_mps);
+        std::mem::swap(&mut self.cur_mps, &mut self.next_mps);
         parser.to_mut().bump();
 
         None
@@ -526,15 +546,18 @@ impl TtParser {
                 next_metavar,
                 seq_depth,
             } => {
-                // Install an empty vec for each metavar within the sequence.
-                for metavar_idx in next_metavar..next_metavar + num_metavar_decls {
-                    mp.push_match(metavar_idx, seq_depth, MatchedSeq(vec![]));
+                if num_metavar_decls != 0 && !checking_for_ambiguity {
+                    if mp.pending == 0 && self.cur_mps.is_empty() && self.next_mps.is_empty() {
+                        self.start_sequence(next_metavar, num_metavar_decls, seq_depth);
+                    } else {
+                        self.pending.push((mp.pending, mp.idx));
+                        mp.pending = self.pending.len();
+                    }
                 }
 
                 if matches!(op, KleeneOp::ZeroOrMore | KleeneOp::ZeroOrOne) {
                     // Try zero matches of this sequence, by skipping over it.
-                    self.cur_mps
-                        .push(MatcherPos { idx: idx_first_after, matches: Rc::clone(&mp.matches) });
+                    self.cur_mps.push(MatcherPos { idx: idx_first_after, ..mp });
                 }
 
                 // Try one or more matches of this sequence, by entering it.
@@ -547,7 +570,7 @@ impl TtParser {
                 // around the loop.
                 let ending_mp = MatcherPos {
                     idx: mp.idx + 1, // +1 skips the Kleene op
-                    matches: Rc::clone(&mp.matches),
+                    ..mp
                 };
                 self.cur_mps.push(ending_mp);
 
@@ -563,7 +586,7 @@ impl TtParser {
                 // fail quietly when it is processed next time around the loop.
                 let ending_mp = MatcherPos {
                     idx: mp.idx + 2, // +2 skips the separator and the Kleene op
-                    matches: Rc::clone(&mp.matches),
+                    ..mp
                 };
                 self.cur_mps.push(ending_mp);
 
@@ -605,7 +628,11 @@ impl TtParser {
                     Err(err) => return Some(self.nt_parsing_error(matcher_loc, err)),
                     Ok(nt) => nt,
                 };
-                mp.push_match(next_metavar, seq_depth, MatchedSingle(nt));
+                if !self.pending.is_empty() {
+                    self.commit_pending(matcher, mp.pending);
+                    mp.pending = 0;
+                }
+                self.push_match(next_metavar, seq_depth, MatchedSingle(nt));
 
                 mp.idx += 1;
                 self.cur_mps.push(mp);
@@ -626,7 +653,10 @@ impl TtParser {
                     return result;
                 }
 
-                let matches = Rc::unwrap_or_clone(mp.matches).into_iter();
+                if !self.pending.is_empty() {
+                    self.commit_pending(matcher, mp.pending);
+                }
+                let matches = std::mem::take(&mut self.matches).into_iter();
                 return Some(Success(self.nameize(matcher, matches)));
             }
         }
@@ -685,7 +715,9 @@ impl TtParser {
         // possible next positions into `next_mps`. After some post-processing, the contents of
         // `next_mps` replenish `cur_mps` and we start over again.
         self.cur_mps.clear();
-        self.cur_mps.push(MatcherPos { idx: 0, matches: Rc::clone(&self.empty_matches) });
+        self.matches.clear();
+        self.pending.clear();
+        self.cur_mps.push(MatcherPos { idx: 0, pending: 0 });
 
         loop {
             assert!(!self.cur_mps.is_empty());
