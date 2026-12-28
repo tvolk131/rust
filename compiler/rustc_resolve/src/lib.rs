@@ -47,6 +47,7 @@ use rustc_ast::{
 use rustc_attr_ir::{LanguageItems, StrippedCfgItem, find_attr};
 use rustc_data_structures::fx::{FxHashMap, FxHashSet, FxIndexMap, FxIndexSet, default};
 use rustc_data_structures::intern::Interned;
+use rustc_data_structures::sharded::ShardedHashMap;
 use rustc_data_structures::steal::Steal;
 use rustc_data_structures::sync::{FreezeReadGuard, FreezeWriteGuard, Lock, RwLock, WorkerLocal};
 use rustc_data_structures::unord::{UnordItems, UnordMap, UnordSet};
@@ -55,9 +56,7 @@ use rustc_expand::base::{DeriveResolution, SyntaxExtension, SyntaxExtensionKind}
 use rustc_feature::{BUILTIN_ATTRIBUTES, Features};
 use rustc_hir::def::Namespace::{self, *};
 use rustc_hir::def::{self, CtorOf, DefKind, MacroKinds, NonMacroAttrKind, PerNS};
-use rustc_hir::def_id::{
-    CRATE_DEF_ID, CrateNum, DefId, DefIdMap, LOCAL_CRATE, LocalDefId, LocalDefIdMap,
-};
+use rustc_hir::def_id::{CRATE_DEF_ID, CrateNum, DefId, LOCAL_CRATE, LocalDefId, LocalDefIdMap};
 use rustc_hir::definitions::{PerParentDisambiguatorState, PerParentDisambiguatorsMap};
 use rustc_hir::{PrimTy, TraitCandidate};
 use rustc_index::bit_set::DenseBitSet;
@@ -1485,7 +1484,7 @@ pub struct Resolver<'ra, 'tcx> {
     /// Lazily populated cache of macro definitions loaded from external crates.
     extern_macro_map: RwLock<FxHashMap<DefId, &'ra Arc<SyntaxExtension>>>,
     /// Resolved parent modules of external macro definitions.
-    extern_macro_def_scopes: RwLock<DefIdMap<ExternModule<'ra>>>,
+    extern_macro_def_scopes: ShardedHashMap<DefId, ExternModule<'ra>>,
     dummy_ext_bang: &'ra Arc<SyntaxExtension>,
     dummy_ext_derive: &'ra Arc<SyntaxExtension>,
     non_macro_attr: &'ra Arc<SyntaxExtension>,

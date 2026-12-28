@@ -185,9 +185,9 @@ impl<'ra, 'tcx> Resolver<'ra, 'tcx> {
             Some(local_def_id) => self.local_macro_def_scopes[&local_def_id].to_module(),
             None => self
                 .extern_macro_def_scopes
-                .borrow_mut()
-                .entry(def_id)
-                .or_insert_with(|| self.get_nearest_non_block_module(def_id).expect_extern())
+                .get_or_insert_with(def_id, || {
+                    self.get_nearest_non_block_module(def_id).expect_extern()
+                })
                 .to_module(),
         }
     }
