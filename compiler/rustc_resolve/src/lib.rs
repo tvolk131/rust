@@ -2431,7 +2431,7 @@ impl<'ra, 'tcx> Resolver<'ra, 'tcx> {
             ctxt = ctxt.normalize_to_macros_2_0();
             ctxt.adjust(ExpnId::root())
         };
-        let krate = match mark {
+        let crate_id = match mark {
             Some(def) => def.expn_data().macro_def_id.map_or(LOCAL_CRATE, |def_id| def_id.krate),
             None => {
                 debug!(
@@ -2441,7 +2441,7 @@ impl<'ra, 'tcx> Resolver<'ra, 'tcx> {
                 return self.graph_root.to_module();
             }
         };
-        let module = self.expect_module(krate.as_def_id());
+        let module = self.expect_module(crate_id.as_def_id());
         debug!(
             "resolve_crate_root({:?}): got module {:?} ({:?}) (ident.span = {:?})",
             ident,
