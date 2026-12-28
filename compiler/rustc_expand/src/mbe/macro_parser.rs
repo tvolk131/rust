@@ -241,7 +241,7 @@ struct MatcherPos {
     /// The index into `TtParser::locs`, which represents the "dot".
     idx: usize,
 
-    // One-based link to uncommitted sequence starts. Zero is the empty path.
+    /// One-based index into `TtParser::pending` for uncommitted sequence starts (`0` = none).
     pending: usize,
 }
 
@@ -421,10 +421,12 @@ pub(crate) struct TtParser {
     /// `parse_tt`.
     next_mps: Vec<MatcherPos>,
 
-    // Parsing a nonterminal requires a unique surviving path. Every active state
-    // therefore has the same captures through the last parsed nonterminal.
+    /// Shared captures through the last parsed nonterminal. Parsing a nonterminal or
+    /// accepting EOF requires a unique surviving path, so every active state agrees up to
+    /// that point.
     matches: Vec<NamedMatch>,
-    // (previous link, index of MatcherLoc::Sequence) for speculative paths.
+
+    /// Parent-linked arena of `(prev_link, seq_loc_idx)` for uncommitted sequence starts.
     pending: Vec<(usize, usize)>,
 
     /// Whether an ambiguity error has occurred.
@@ -442,17 +444,10 @@ impl TtParser {
         }
     }
 
-    #[inline]
-    fn start_sequence(&mut self, start: usize, count: usize, depth: usize) {
-        for idx in start..start + count {
-            self.push_match(idx, depth, MatchedSeq(vec![]));
-        }
-    }
-
     fn commit_pending(&mut self, matcher: &[MatcherLoc], mut link: usize) {
         // Only one path remains. Compact it into the tail in entry order.
-        // Each parent is earlier in the vector, so this cannot overwrite an
-        // unread parent. Do this iteratively even on deeply nested input.
+        // Each parent sits earlier in `self.pending`, so `link <= dest` holds
+        // throughout and we never overwrite an unread parent.
         let mut dest = self.pending.len();
         while link != 0 {
             let node = self.pending[link - 1];
@@ -466,7 +461,9 @@ impl TtParser {
             else {
                 unreachable!()
             };
-            self.start_sequence(next_metavar, num_metavar_decls, seq_depth);
+            for idx in next_metavar..next_metavar + num_metavar_decls {
+                self.push_match(idx, seq_depth, MatchedSeq(vec![]));
+            }
         }
         self.pending.clear();
     }
@@ -547,12 +544,8 @@ impl TtParser {
                 seq_depth,
             } => {
                 if num_metavar_decls != 0 && !checking_for_ambiguity {
-                    if mp.pending == 0 && self.cur_mps.is_empty() && self.next_mps.is_empty() {
-                        self.start_sequence(next_metavar, num_metavar_decls, seq_depth);
-                    } else {
-                        self.pending.push((mp.pending, mp.idx));
-                        mp.pending = self.pending.len();
-                    }
+                    self.pending.push((mp.pending, mp.idx));
+                    mp.pending = self.pending.len();
                 }
 
                 if matches!(op, KleeneOp::ZeroOrMore | KleeneOp::ZeroOrOne) {
