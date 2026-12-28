@@ -181,14 +181,11 @@ impl<'ra, 'tcx> Resolver<'ra, 'tcx> {
     }
 
     pub(crate) fn macro_def_scope(&self, def_id: DefId) -> Module<'ra> {
-        match def_id.as_local() {
-            Some(local_def_id) => self.local_macro_def_scopes[&local_def_id].to_module(),
-            None => self
-                .extern_macro_def_scopes
-                .get_or_insert_with(def_id, || {
-                    self.get_nearest_non_block_module(def_id).expect_extern()
-                })
-                .to_module(),
+        if let Some(id) = def_id.as_local() {
+            self.local_macro_def_scopes[&id].to_module()
+        } else {
+            // A macro is never a module itself, so start from its parent.
+            self.get_nearest_non_block_module(self.tcx.parent(def_id))
         }
     }
 

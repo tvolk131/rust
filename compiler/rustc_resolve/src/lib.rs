@@ -47,7 +47,6 @@ use rustc_ast::{
 use rustc_attr_ir::{LanguageItems, StrippedCfgItem, find_attr};
 use rustc_data_structures::fx::{FxHashMap, FxHashSet, FxIndexMap, FxIndexSet, default};
 use rustc_data_structures::intern::Interned;
-use rustc_data_structures::sharded::ShardedHashMap;
 use rustc_data_structures::steal::Steal;
 use rustc_data_structures::sync::{FreezeReadGuard, FreezeWriteGuard, Lock, RwLock, WorkerLocal};
 use rustc_data_structures::unord::{UnordItems, UnordMap, UnordSet};
@@ -1483,8 +1482,6 @@ pub struct Resolver<'ra, 'tcx> {
     local_macro_map: FxHashMap<LocalDefId, &'ra Arc<SyntaxExtension>> = default::fx_hash_map(),
     /// Lazily populated cache of macro definitions loaded from external crates.
     extern_macro_map: RwLock<FxHashMap<DefId, &'ra Arc<SyntaxExtension>>>,
-    /// Resolved parent modules of external macro definitions.
-    extern_macro_def_scopes: ShardedHashMap<DefId, ExternModule<'ra>>,
     dummy_ext_bang: &'ra Arc<SyntaxExtension>,
     dummy_ext_derive: &'ra Arc<SyntaxExtension>,
     non_macro_attr: &'ra Arc<SyntaxExtension>,
@@ -1922,7 +1919,6 @@ impl<'ra, 'tcx> Resolver<'ra, 'tcx> {
             registered_attr_tools,
             registered_lint_tools,
             extern_macro_map: Default::default(),
-            extern_macro_def_scopes: Default::default(),
             dummy_ext_bang: arenas.alloc_macro(SyntaxExtension::dummy_bang(edition)),
             dummy_ext_derive: arenas.alloc_macro(SyntaxExtension::dummy_derive(edition)),
             non_macro_attr: arenas.alloc_macro(SyntaxExtension::non_macro_attr(edition)),
@@ -2435,8 +2431,8 @@ impl<'ra, 'tcx> Resolver<'ra, 'tcx> {
             ctxt = ctxt.normalize_to_macros_2_0();
             ctxt.adjust(ExpnId::root())
         };
-        let module = match mark {
-            Some(def) => self.expn_def_scope(def),
+        let krate = match mark {
+            Some(def) => def.expn_data().macro_def_id.map_or(LOCAL_CRATE, |def_id| def_id.krate),
             None => {
                 debug!(
                     "resolve_crate_root({:?}): found no mark (ident.span = {:?})",
@@ -2445,9 +2441,7 @@ impl<'ra, 'tcx> Resolver<'ra, 'tcx> {
                 return self.graph_root.to_module();
             }
         };
-        let module = self.expect_module(
-            module.opt_def_id().map_or(LOCAL_CRATE, |def_id| def_id.krate).as_def_id(),
-        );
+        let module = self.expect_module(krate.as_def_id());
         debug!(
             "resolve_crate_root({:?}): got module {:?} ({:?}) (ident.span = {:?})",
             ident,
