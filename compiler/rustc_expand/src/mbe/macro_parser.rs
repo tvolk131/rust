@@ -4,6 +4,11 @@
 //! pathological cases, is worse than traditional use of NFA or Earley parsing, but it's an easier
 //! fit for Macro-by-Example-style rules.
 //!
+//! All active matcher positions share the captures committed through the last parsed
+//! nonterminal. Between nonterminals, speculative positions can differ only in which sequences
+//! they entered, recorded as parent-linked entries in `TtParser::pending` and committed once
+//! `check_for_ambiguity` guarantees a unique surviving position.
+//!
 //! We don't say this parser uses the Earley algorithm, because it's unnecessarily inaccurate.
 //! The macro parser restricts itself to the features of finite state automata. Earley parsers
 //! can be described as an extension of NFAs with completion rules, prediction rules, and recursion.
@@ -236,50 +241,32 @@ pub(super) fn compute_locs(matcher: &[TokenTree]) -> Vec<MatcherLoc> {
     locs
 }
 
+/// One-based index into `TtParser::pending` (`None` = no uncommitted sequence starts).
+type PendingLink = Option<NonZero<usize>>;
+
+/// An uncommitted `MatcherLoc::Sequence` entry recorded while multiple matcher positions are
+/// active between nonterminals.
+#[derive(Debug, Copy, Clone)]
+struct PendingSeq {
+    /// Earlier entry in `TtParser::pending` for the same speculative path (`None` = root).
+    parent: PendingLink,
+    /// Index of the `MatcherLoc::Sequence` in `matcher`.
+    seq_idx: usize,
+}
+
 /// A single matcher position, representing the state of matching.
 #[derive(Debug, Copy, Clone)]
 struct MatcherPos {
-    /// The index into `TtParser::locs`, which represents the "dot".
+    /// The index into `matcher`, which represents the "dot".
     idx: usize,
 
-    /// One-based index into `TtParser::pending` for uncommitted sequence starts.
-    pending: Option<NonZero<usize>>,
+    /// Head of this position's uncommitted sequence-start chain in `TtParser::pending`.
+    pending: PendingLink,
 }
 
 // This type is used a lot. Make sure it doesn't unintentionally get bigger.
 #[cfg(target_pointer_width = "64")]
 rustc_data_structures::static_assert_size!(MatcherPos, 16);
-
-impl TtParser {
-    /// Adds `m` as a named match for the `metavar_idx`-th metavar. There are only two call sites,
-    /// and both are hot enough to be always worth inlining.
-    #[inline(always)]
-    fn push_match(&mut self, metavar_idx: usize, seq_depth: usize, m: NamedMatch) {
-        let matches = &mut self.matches;
-        match seq_depth {
-            0 => {
-                // We are not within a sequence. Just append `m`.
-                assert_eq!(metavar_idx, matches.len());
-                matches.push(m);
-            }
-            _ => {
-                // We are within a sequence. Find the final `MatchedSeq` at the appropriate depth
-                // and append `m` to its vector.
-                let mut curr = &mut matches[metavar_idx];
-                for _ in 0..seq_depth - 1 {
-                    match curr {
-                        MatchedSeq(seq) => curr = seq.last_mut().unwrap(),
-                        _ => unreachable!(),
-                    }
-                }
-                match curr {
-                    MatchedSeq(seq) => seq.push(m),
-                    _ => unreachable!(),
-                }
-            }
-        }
-    }
-}
 
 /// Represents the possible results of an attempted parse.
 #[derive(Debug)]
@@ -422,43 +409,94 @@ pub(crate) struct TtParser {
     /// `parse_tt`.
     next_mps: Vec<MatcherPos>,
 
-    /// Shared captures through the last parsed nonterminal. Parsing a nonterminal or
-    /// accepting EOF requires a unique surviving path, so every active state agrees up to
+    /// Shared captures committed through the last parsed nonterminal. Parsing a nonterminal or
+    /// accepting EOF requires a unique surviving path, so every active position agrees up to
     /// that point.
     matches: Vec<NamedMatch>,
 
-    /// Parent-linked arena of `(prev_link, seq_loc_idx)` for uncommitted sequence starts.
-    pending: Vec<(Option<NonZero<usize>>, usize)>,
+    /// Parent-linked arena of uncommitted sequence starts for active speculative paths.
+    /// Every parent sits at a strictly smaller index than its child; links are valid only
+    /// until the next `commit_pending`, `compact_pending`, or `parse_tt` reset.
+    pending: Vec<PendingSeq>,
+
+    /// Length threshold at which `compact_pending` reclaims abandoned `pending` entries.
+    compact_at: usize,
 
     /// Whether an ambiguity error has occurred.
     found_ambiguity: bool,
 }
 
 impl TtParser {
+    const INITIAL_COMPACT_AT: usize = 512;
+
     pub(super) fn new() -> TtParser {
         TtParser {
             cur_mps: vec![],
             next_mps: vec![],
             matches: vec![],
             pending: vec![],
+            compact_at: Self::INITIAL_COMPACT_AT,
             found_ambiguity: false,
         }
     }
 
-    fn commit_pending(&mut self, matcher: &[MatcherLoc], mut link: Option<NonZero<usize>>) {
+    /// Adds `m` as a named match for the `metavar_idx`-th metavar. There are only two call sites,
+    /// and both are hot enough to be always worth inlining.
+    #[inline(always)]
+    fn push_match(&mut self, metavar_idx: usize, seq_depth: usize, m: NamedMatch) {
+        let matches = &mut self.matches;
+        match seq_depth {
+            0 => {
+                // We are not within a sequence. Just append `m`.
+                assert_eq!(metavar_idx, matches.len());
+                matches.push(m);
+            }
+            _ => {
+                // We are within a sequence. Find the final `MatchedSeq` at the appropriate depth
+                // and append `m` to its vector.
+                let mut curr = &mut matches[metavar_idx];
+                for _ in 0..seq_depth - 1 {
+                    match curr {
+                        MatchedSeq(seq) => curr = seq.last_mut().unwrap(),
+                        _ => unreachable!(),
+                    }
+                }
+                match curr {
+                    MatchedSeq(seq) => seq.push(m),
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+
+    /// Commits the surviving path's uncommitted sequence starts into `self.matches` and clears
+    /// any abandoned entries in `self.pending`. Must only be called after `check_for_ambiguity`
+    /// guarantees a unique surviving path.
+    #[inline(always)]
+    fn commit_pending(&mut self, matcher: &[MatcherLoc], pending: &mut PendingLink) {
+        if !self.pending.is_empty() {
+            self.commit_pending_slow(matcher, pending.take());
+        } else {
+            debug_assert!(pending.is_none());
+        }
+    }
+
+    #[inline(never)]
+    fn commit_pending_slow(&mut self, matcher: &[MatcherLoc], mut link: PendingLink) {
         // Only one path remains. Compact it into the tail in entry order.
-        // Each parent sits earlier in `self.pending`, so `link <= dest` holds
+        // Each parent sits earlier in `self.pending`, so `idx.get() <= dest` holds
         // throughout and we never overwrite an unread parent.
         let mut dest = self.pending.len();
         while let Some(idx) = link {
+            debug_assert!(idx.get() <= dest);
             let node = self.pending[idx.get() - 1];
             dest -= 1;
             self.pending[dest] = node;
-            link = node.0;
+            link = node.parent;
         }
         for i in dest..self.pending.len() {
             let MatcherLoc::Sequence { next_metavar, num_metavar_decls, seq_depth, .. } =
-                matcher[self.pending[i].1]
+                matcher[self.pending[i].seq_idx]
             else {
                 unreachable!()
             };
@@ -467,6 +505,43 @@ impl TtParser {
             }
         }
         self.pending.clear();
+        self.compact_at = Self::INITIAL_COMPACT_AT;
+    }
+
+    /// Reclaims abandoned `self.pending` entries not reachable from `self.cur_mps`, bounding
+    /// arena memory on long literal-only stretches without nonterminals.
+    #[cold]
+    fn compact_pending(&mut self) {
+        let mut remap = vec![0usize; self.pending.len()];
+        for mp in &self.cur_mps {
+            let mut link = mp.pending;
+            while let Some(idx) = link {
+                let slot = idx.get() - 1;
+                if remap[slot] != 0 {
+                    break;
+                }
+                remap[slot] = 1;
+                link = self.pending[slot].parent;
+            }
+        }
+
+        let mut kept = 0;
+        for i in 0..self.pending.len() {
+            if remap[i] != 0 {
+                let node = self.pending[i];
+                let parent = node.parent.map(|p| NonZero::new(remap[p.get() - 1]).unwrap());
+                self.pending[kept] = PendingSeq { parent, seq_idx: node.seq_idx };
+                kept += 1;
+                remap[i] = kept;
+            }
+        }
+        self.pending.truncate(kept);
+        for mp in &mut self.cur_mps {
+            if let Some(idx) = mp.pending {
+                mp.pending = NonZero::new(remap[idx.get() - 1]);
+            }
+        }
+        self.compact_at = Self::INITIAL_COMPACT_AT.max(kept.saturating_mul(2));
     }
 
     pub(super) fn has_no_remaining_items_for_step(&self) -> bool {
@@ -478,8 +553,8 @@ impl TtParser {
     ///
     /// # Returns
     ///
-    /// `Some(result)` if everything is finished, `None` otherwise. Note that matches are kept
-    /// track of through the mps generated.
+    /// `Some(result)` if everything is finished, `None` otherwise. Captures are accumulated in
+    /// `self.matches`, with uncommitted sequence starts tracked in `self.pending`.
     fn parse_tt_inner<'matcher, T: Tracker<'matcher>>(
         &mut self,
         parser: &mut Cow<'_, Parser<'_>>,
@@ -500,9 +575,11 @@ impl TtParser {
             return Some(Failure);
         }
 
-        // Dump all possible `next_mps` into `cur_mps` for the next iteration. Then
-        // process the next token.
+        // Swap `next_mps` into `cur_mps` (which is now empty), then process the next token.
         std::mem::swap(&mut self.cur_mps, &mut self.next_mps);
+        if self.pending.len() >= self.compact_at {
+            self.compact_pending();
+        }
         parser.to_mut().bump();
 
         None
@@ -537,15 +614,11 @@ impl TtParser {
                     self.next_mps.push(mp);
                 }
             }
-            &MatcherLoc::Sequence {
-                op,
-                num_metavar_decls,
-                idx_first_after,
-                next_metavar,
-                seq_depth,
-            } => {
+            &MatcherLoc::Sequence { op, num_metavar_decls, idx_first_after, .. } => {
+                // Record this sequence start for later commit; positions probed under
+                // `checking_for_ambiguity` can never survive, so skip recording them.
                 if num_metavar_decls != 0 && !checking_for_ambiguity {
-                    self.pending.push((mp.pending, mp.idx));
+                    self.pending.push(PendingSeq { parent: mp.pending, seq_idx: mp.idx });
                     mp.pending = NonZero::new(self.pending.len());
                 }
 
@@ -622,10 +695,8 @@ impl TtParser {
                     Err(err) => return Some(self.nt_parsing_error(matcher_loc, err)),
                     Ok(nt) => nt,
                 };
-                if !self.pending.is_empty() {
-                    self.commit_pending(matcher, mp.pending);
-                    mp.pending = None;
-                }
+                // Commit after `parse_nonterminal` succeeds so failed parses skip replay.
+                self.commit_pending(matcher, &mut mp.pending);
                 self.push_match(next_metavar, seq_depth, MatchedSingle(nt));
 
                 mp.idx += 1;
@@ -647,9 +718,7 @@ impl TtParser {
                     return result;
                 }
 
-                if !self.pending.is_empty() {
-                    self.commit_pending(matcher, mp.pending);
-                }
+                self.commit_pending(matcher, &mut mp.pending);
                 let matches = std::mem::take(&mut self.matches).into_iter();
                 return Some(Success(self.nameize(matcher, matches)));
             }
@@ -711,6 +780,7 @@ impl TtParser {
         self.cur_mps.clear();
         self.matches.clear();
         self.pending.clear();
+        self.compact_at = Self::INITIAL_COMPACT_AT;
         self.cur_mps.push(MatcherPos { idx: 0, pending: None });
 
         loop {
