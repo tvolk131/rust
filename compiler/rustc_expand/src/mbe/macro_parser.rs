@@ -21,13 +21,11 @@
 //! The parser walks through the input a token at a time, maintaining a list
 //! of threads consistent with the current position in the input string: `cur_mps`.
 //!
-//! As it processes them, it fills up `eof_mps` with threads that would be valid if
-//! the macro invocation is now over, `bb_mps` with threads that are waiting on
-//! a Rust non-terminal like `$e:expr`, and `next_mps` with threads that are waiting
-//! on a particular token. Most of the logic concerns moving the · through the
-//! repetitions indicated by Kleene stars. The rules for moving the · without
-//! consuming any input are called epsilon transitions. It only advances or calls
-//! out to the real Rust parser when no `cur_mps` threads remain.
+//! As it processes them, it fills `next_mps` with threads waiting on a particular token,
+//! and eagerly checks for ambiguity before parsing a Rust non-terminal (like `$e:expr`) or
+//! accepting EOF. Most of the logic concerns moving the · through the repetitions indicated
+//! by Kleene stars. The rules for moving the · without consuming any input are called
+//! epsilon transitions. It only advances to the next token when no `cur_mps` threads remain.
 //!
 //! Example:
 //!
@@ -508,12 +506,13 @@ impl TtParser {
         self.compact_at = Self::INITIAL_COMPACT_AT;
     }
 
-    /// Reclaims abandoned `self.pending` entries not reachable from `self.cur_mps`, bounding
-    /// arena memory on long literal-only stretches without nonterminals.
+    /// Reclaims abandoned `self.pending` entries not reachable from `self.cur_mps` or
+    /// `self.next_mps`, bounding arena memory across both long literal-only stretches and
+    /// single-token epsilon-expansion bursts.
     #[cold]
     fn compact_pending(&mut self) {
         let mut remap = vec![0usize; self.pending.len()];
-        for mp in &self.cur_mps {
+        for mp in self.cur_mps.iter().chain(&self.next_mps) {
             let mut link = mp.pending;
             while let Some(idx) = link {
                 let slot = idx.get() - 1;
@@ -536,12 +535,15 @@ impl TtParser {
             }
         }
         self.pending.truncate(kept);
-        for mp in &mut self.cur_mps {
+        for mp in self.cur_mps.iter_mut().chain(&mut self.next_mps) {
             if let Some(idx) = mp.pending {
-                mp.pending = NonZero::new(remap[idx.get() - 1]);
+                mp.pending = Some(NonZero::new(remap[idx.get() - 1]).unwrap());
             }
         }
-        self.compact_at = Self::INITIAL_COMPACT_AT.max(kept.saturating_mul(2));
+        let frontier = self.cur_mps.len().saturating_add(self.next_mps.len());
+        self.compact_at =
+            Self::INITIAL_COMPACT_AT.max(kept.saturating_mul(2).saturating_add(frontier));
+        debug_assert!(self.pending.len() < self.compact_at);
     }
 
     pub(super) fn has_no_remaining_items_for_step(&self) -> bool {
@@ -549,7 +551,7 @@ impl TtParser {
     }
 
     /// Process the matcher positions of `cur_mps` until it is empty. In the process, this will
-    /// produce more mps in `next_mps` and `bb_mps`.
+    /// produce more mps in `next_mps`.
     ///
     /// # Returns
     ///
@@ -565,6 +567,9 @@ impl TtParser {
             if let Some(result) = self.match_one(parser, matcher, mp, track, false) {
                 return Some(result);
             }
+            if self.pending.len() >= self.compact_at {
+                self.compact_pending();
+            }
         }
 
         // FIXME: Error messages here could be improved with links to original rules.
@@ -577,9 +582,6 @@ impl TtParser {
 
         // Swap `next_mps` into `cur_mps` (which is now empty), then process the next token.
         std::mem::swap(&mut self.cur_mps, &mut self.next_mps);
-        if self.pending.len() >= self.compact_at {
-            self.compact_pending();
-        }
         parser.to_mut().bump();
 
         None
