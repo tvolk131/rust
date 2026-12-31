@@ -68,6 +68,7 @@
 
 use std::borrow::Cow;
 use std::fmt::Display;
+use std::num::NonZero;
 use std::ops::ControlFlow;
 
 pub(crate) use NamedMatch::*;
@@ -241,8 +242,8 @@ struct MatcherPos {
     /// The index into `TtParser::locs`, which represents the "dot".
     idx: usize,
 
-    /// One-based index into `TtParser::pending` for uncommitted sequence starts (`0` = none).
-    pending: usize,
+    /// One-based index into `TtParser::pending` for uncommitted sequence starts.
+    pending: Option<NonZero<usize>>,
 }
 
 // This type is used a lot. Make sure it doesn't unintentionally get bigger.
@@ -427,7 +428,7 @@ pub(crate) struct TtParser {
     matches: Vec<NamedMatch>,
 
     /// Parent-linked arena of `(prev_link, seq_loc_idx)` for uncommitted sequence starts.
-    pending: Vec<(usize, usize)>,
+    pending: Vec<(Option<NonZero<usize>>, usize)>,
 
     /// Whether an ambiguity error has occurred.
     found_ambiguity: bool,
@@ -444,13 +445,13 @@ impl TtParser {
         }
     }
 
-    fn commit_pending(&mut self, matcher: &[MatcherLoc], mut link: usize) {
+    fn commit_pending(&mut self, matcher: &[MatcherLoc], mut link: Option<NonZero<usize>>) {
         // Only one path remains. Compact it into the tail in entry order.
         // Each parent sits earlier in `self.pending`, so `link <= dest` holds
         // throughout and we never overwrite an unread parent.
         let mut dest = self.pending.len();
-        while link != 0 {
-            let node = self.pending[link - 1];
+        while let Some(idx) = link {
+            let node = self.pending[idx.get() - 1];
             dest -= 1;
             self.pending[dest] = node;
             link = node.0;
@@ -545,7 +546,7 @@ impl TtParser {
             } => {
                 if num_metavar_decls != 0 && !checking_for_ambiguity {
                     self.pending.push((mp.pending, mp.idx));
-                    mp.pending = self.pending.len();
+                    mp.pending = NonZero::new(self.pending.len());
                 }
 
                 if matches!(op, KleeneOp::ZeroOrMore | KleeneOp::ZeroOrOne) {
@@ -623,7 +624,7 @@ impl TtParser {
                 };
                 if !self.pending.is_empty() {
                     self.commit_pending(matcher, mp.pending);
-                    mp.pending = 0;
+                    mp.pending = None;
                 }
                 self.push_match(next_metavar, seq_depth, MatchedSingle(nt));
 
@@ -710,7 +711,7 @@ impl TtParser {
         self.cur_mps.clear();
         self.matches.clear();
         self.pending.clear();
-        self.cur_mps.push(MatcherPos { idx: 0, pending: 0 });
+        self.cur_mps.push(MatcherPos { idx: 0, pending: None });
 
         loop {
             assert!(!self.cur_mps.is_empty());
